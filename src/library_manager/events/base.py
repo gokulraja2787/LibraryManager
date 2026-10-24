@@ -1,0 +1,1 @@
+"""Events base module."""

@@ -1,0 +1,1 @@
+"""Service common module."""

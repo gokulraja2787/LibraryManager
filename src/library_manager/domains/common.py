@@ -1,0 +1,1 @@
+"""Domains common module."""
