@@ -27,6 +27,7 @@ class Book:
     isbn: Isbn
     title: str
     author: str
+    version: int = 1
     publisher: str | None = None
     published_year: int | None = None
     is_archived: bool = False

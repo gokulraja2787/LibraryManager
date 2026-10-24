@@ -147,10 +147,12 @@ def make_user_account(**overrides: Any) -> UserAccount:
     return UserAccount(**{**fields, **overrides})
 
 
-def make_auth_session(**overrides: Any) -> AuthSession:
+def make_auth_session(
+    *, user_id: UUID | None = None, **overrides: Any
+) -> AuthSession:
     fields: dict[str, Any] = {
         "id": uuid4(),
-        "user_id": uuid4(),
+        "user_id": user_id or uuid4(),
         "issued_at": NOW,
         "expires_at": NOW + SESSION_LIFETIME,
     }

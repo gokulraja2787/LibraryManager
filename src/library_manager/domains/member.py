@@ -74,6 +74,7 @@ class Member:
     email: Email
     status: MemberStatus
     enrolled_on: date
+    version: int = 1
     phone: Phone | None = None
     address: str | None = None
 
@@ -178,6 +179,11 @@ class ContactChangeRequest:
 # --------------------------------------------------------------------------- #
 # Loans
 # --------------------------------------------------------------------------- #
+
+
+class LoanStatus(StrEnum):
+    ACTIVE = "ACTIVE"
+    RETURNED = "RETURNED"
 
 
 class LoanVersionKind(StrEnum):

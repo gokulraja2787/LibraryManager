@@ -12,6 +12,14 @@ dependencies = [
     "pydantic>=2.0.0",
 ]
 
+[project.optional-dependencies]
+test = [
+    "pytest",
+    "pytest-cov",
+    "hypothesis",
+    "pyyaml>=6.0",
+]
+
 [tool.setuptools.packages.find]
 where = ["src"]
 
@@ -19,6 +27,11 @@ where = ["src"]
 testpaths = ["tests"]
 pythonpath = ["src", "."]
 addopts = "-v --cov=library_manager --cov-report=term-missing"
+filterwarnings = [
+    # "copy" is a spec-mandated field name in openapi.yaml (LoanRead, ReservationRead, DueItem);
+    # it legitimately shadows BaseModel.copy.
+    "ignore:Field name \"copy\" in .* shadows an attribute in parent:UserWarning",
+]
 
 [tool.ruff]
 src = ["src", "."]
