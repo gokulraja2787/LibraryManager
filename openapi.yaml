@@ -1,0 +1,2336 @@
+openapi: 3.1.0
+info:
+  title: Library Manager API
+  version: 0.1.0
+  summary: Book catalogue, members, circulation, reservations, dashboards and daily jobs.
+  description: |
+    Design-first contract and source of truth. Pydantic models (`dto/api/`) and the React client are
+    generated from, or checked against, this file. See `docs/design/` (01 architecture, 02 entities,
+    03 DTOs, 04 interfaces).
+
+    **Authentication.** `POST /auth/login` returns a bearer token. A session lasts exactly 30 minutes from
+    login for active and idle users alike. There is no refresh token and no extension. After that, every
+    call returns 401 `SESSION_EXPIRED` and the user signs in again.
+
+    **Roles.** `librarian` (also the administrator) and `member`. Each operation lists who may call it in
+    `x-required-role` (`public`, `any`, `librarian`, `member`). Where it says `any`, a member only ever
+    sees their own data: another member's resource returns 404 `NOT_FOUND`, never 403, so ids are not
+    revealed.
+
+    **Errors.** Every 4xx response is an RFC 9457 `application/problem+json` body (`Problem`) with a
+    machine-readable `code`. 422 means the request is malformed. 409 means the request is valid but the
+    current state does not allow it.
+
+    **Optimistic locking.** Mutable resources expose `version`. Updates send the version they read; a
+    mismatch returns 409 `VERSION_CONFLICT`.
+
+    **Conventions.** `snake_case` fields. Dates are `YYYY-MM-DD` in the library timezone; timestamps are
+    RFC 3339 UTC. Request bodies reject unknown fields. Lists are always paged. In responses, a property
+    that is not in `required` is omitted when it does not apply; a nullable property is always present.
+  license:
+    name: Proprietary
+    identifier: LicenseRef-Proprietary
+servers:
+  - url: http://localhost:8000
+    description: Local development (Docker Compose)
+tags:
+  - name: Auth
+    description: Login, logout, current user, password.
+  - name: Books
+    description: Catalogue maintenance (add, edit, remove books).
+  - name: Copies
+    description: Physical copies and copy tracking. Librarian only.
+  - name: Members
+    description: Enrolment and contact maintenance. Librarian only.
+  - name: Contact changes
+    description: Four-eyes workflow. Members request, librarians approve or reject (R12).
+  - name: Loans
+    description: Issue, return and renew.
+  - name: Reservations
+    description: Reserving a title that has no available copy.
+  - name: Dashboard
+    description: Borrowed books, due dates and borrowing history.
+  - name: System
+    description: Dues report, notification outbox and scheduled jobs. Librarian only.
+  - name: Operations
+    description: Health.
+
+security:
+  - bearerAuth: []
+
+paths:
+  /health:
+    get:
+      tags: [Operations]
+      operationId: getHealth
+      summary: Liveness check
+      description: Used by Docker Compose. Does not touch the database.
+      security: []
+      x-required-role: public
+      responses:
+        '200':
+          description: Service is running.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthStatus'
+
+  # ------------------------------------------------------------------ Auth
+  /auth/login:
+    post:
+      tags: [Auth]
+      operationId: login
+      summary: Sign in with email and password
+      description: |
+        Creates a 30-minute session. A wrong email and a wrong password return the same 401
+        `INVALID_CREDENTIALS`, so callers cannot discover which emails exist.
+      security: []
+      x-required-role: public
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginRequest'
+      responses:
+        '200':
+          description: Signed in.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TokenResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+
+  /auth/logout:
+    post:
+      tags: [Auth]
+      operationId: logout
+      summary: End the current session
+      description: Revokes the current session immediately.
+      x-required-role: any
+      responses:
+        '204':
+          description: Session revoked.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /auth/me:
+    get:
+      tags: [Auth]
+      operationId: getCurrentUser
+      summary: Current user and session expiry
+      description: |
+        The React app uses `role` to choose the librarian console or the member dashboard, and
+        `session_expires_at` to sign the user out on time.
+      x-required-role: any
+      responses:
+        '200':
+          description: The signed-in user.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CurrentUser'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /auth/password:
+    post:
+      tags: [Auth]
+      operationId: changePassword
+      summary: Change own password
+      description: |
+        Revokes all of the user's sessions, so the user must sign in again (R13). A wrong current password
+        returns 409 `CURRENT_PASSWORD_INCORRECT`, not 401, because the SPA treats every 401 as "signed out".
+      x-required-role: any
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PasswordChange'
+      responses:
+        '204':
+          description: Password changed; all sessions revoked.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+
+  # ----------------------------------------------------------------- Books
+  /books:
+    get:
+      tags: [Books]
+      operationId: listBooks
+      summary: Search the catalogue
+      description: |
+        Members never see archived books. A member who sends `include_archived=true` gets 403 `FORBIDDEN`.
+      x-required-role: any
+      parameters:
+        - name: q
+          in: query
+          description: Matches title, author or ISBN.
+          schema:
+            type: string
+            maxLength: 200
+        - name: available_only
+          in: query
+          schema:
+            type: boolean
+        - name: include_archived
+          in: query
+          description: Librarian only.
+          schema:
+            type: boolean
+            default: false
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Offset'
+      responses:
+        '200':
+          description: A page of books.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BookSummaryPage'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+    post:
+      tags: [Books]
+      operationId: createBook
+      summary: Add a book to the catalogue
+      description: Creates the book and `initial_copies` copies with generated barcodes.
+      x-required-role: librarian
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BookCreate'
+      responses:
+        '201':
+          description: Book created.
+          headers:
+            Location:
+              $ref: '#/components/headers/Location'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BookRead'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+
+  /books/{book_id}:
+    parameters:
+      - $ref: '#/components/parameters/BookId'
+    get:
+      tags: [Books]
+      operationId: getBook
+      summary: Get a book
+      description: Members get 404 for archived books.
+      x-required-role: any
+      responses:
+        '200':
+          description: The book.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BookRead'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    patch:
+      tags: [Books]
+      operationId: updateBook
+      summary: Edit a book
+      description: |
+        Only the fields sent are changed; `null` clears `publisher` and `published_year`. `version` is required.
+      x-required-role: librarian
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BookUpdate'
+      responses:
+        '200':
+          description: Updated book.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BookRead'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+    delete:
+      tags: [Books]
+      operationId: removeBook
+      summary: Remove a book
+      description: |
+        Hard-deletes the book if none of its copies was ever lent, otherwise archives it (R8). The response
+        says which happened. Refused with 409 `BOOK_IN_USE` while any copy is on loan or on the hold shelf,
+        or any reservation is open.
+      x-required-role: librarian
+      responses:
+        '200':
+          description: Book removed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RemovalResult'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+
+  /books/{book_id}/copies:
+    parameters:
+      - $ref: '#/components/parameters/BookId'
+    get:
+      tags: [Copies]
+      operationId: listBookCopies
+      summary: List the copies of a book
+      description: Includes who holds each copy and when it is due, so copies can be tracked.
+      x-required-role: librarian
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Offset'
+      responses:
+        '200':
+          description: A page of copies.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CopyPage'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    post:
+      tags: [Copies]
+      operationId: addCopy
+      summary: Add a copy to a book
+      description: Fails with 409 `BOOK_ARCHIVED` for archived books.
+      x-required-role: librarian
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CopyCreate'
+      responses:
+        '201':
+          description: Copy added.
+          headers:
+            Location:
+              $ref: '#/components/headers/Location'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CopyRead'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+
+  /copies/{copy_id}:
+    parameters:
+      - $ref: '#/components/parameters/CopyId'
+    get:
+      tags: [Copies]
+      operationId: getCopy
+      summary: Get a copy and its current loan or hold
+      x-required-role: librarian
+      responses:
+        '200':
+          description: The copy.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CopyRead'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /copies/{copy_id}/status:
+    parameters:
+      - $ref: '#/components/parameters/CopyId'
+    post:
+      tags: [Copies]
+      operationId: changeCopyStatus
+      summary: Withdraw, mark lost, or mark found
+      description: |
+        Only transitions in the copy state machine (02-entities section 3) are allowed; anything else returns
+        409 `INVALID_STATUS_TRANSITION`. Withdrawing needs the copy to be `AVAILABLE` (R9), otherwise 409
+        `COPY_NOT_WITHDRAWABLE`. `ON_LOAN` and `ON_HOLD_SHELF` are set only by circulation.
+      x-required-role: librarian
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CopyStatusChange'
+      responses:
+        '200':
+          description: Updated copy.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CopyRead'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+
+  # --------------------------------------------------------------- Members
+  /members:
+    get:
+      tags: [Members]
+      operationId: listMembers
+      summary: Search members
+      x-required-role: librarian
+      parameters:
+        - name: q
+          in: query
+          description: Matches name, email or membership number.
+          schema:
+            type: string
+            maxLength: 200
+        - name: status
+          in: query
+          schema:
+            $ref: '#/components/schemas/MemberStatus'
+        - name: has_overdue
+          in: query
+          schema:
+            type: boolean
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Offset'
+      responses:
+        '200':
+          description: A page of members.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemberSummaryPage'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+    post:
+      tags: [Members]
+      operationId: enrolMember
+      summary: Enrol a member
+      description: |
+        Only librarians enrol members (R10). Creates the member and their login account in one transaction;
+        the email is the login. The librarian gives the member the initial password.
+      x-required-role: librarian
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MemberEnrol'
+      responses:
+        '201':
+          description: Member enrolled.
+          headers:
+            Location:
+              $ref: '#/components/headers/Location'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemberRead'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+
+  /members/{member_id}:
+    parameters:
+      - $ref: '#/components/parameters/MemberId'
+    get:
+      tags: [Members]
+      operationId: getMember
+      summary: Get a member
+      x-required-role: librarian
+      responses:
+        '200':
+          description: The member.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemberRead'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    patch:
+      tags: [Members]
+      operationId: updateMemberContact
+      summary: Update a member's contact details
+      description: |
+        Applies immediately, with no approval (R12). The name cannot be changed in v1 (R12a). Changing
+        `email` changes the login and revokes the member's sessions.
+      x-required-role: librarian
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MemberContactUpdate'
+      responses:
+        '200':
+          description: Updated member.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemberRead'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+
+  /members/{member_id}/status:
+    parameters:
+      - $ref: '#/components/parameters/MemberId'
+    post:
+      tags: [Members]
+      operationId: changeMemberStatus
+      summary: Activate, suspend or close a member
+      description: Closing is refused with 409 `MEMBER_HAS_ACTIVE_LOANS` while the member has active loans.
+      x-required-role: librarian
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MemberStatusChange'
+      responses:
+        '200':
+          description: Updated member.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemberRead'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+
+  /members/{member_id}/dashboard:
+    parameters:
+      - $ref: '#/components/parameters/MemberId'
+    get:
+      tags: [Dashboard]
+      operationId: getMemberDashboard
+      summary: A member's dashboard, as seen by a librarian
+      x-required-role: librarian
+      responses:
+        '200':
+          description: The dashboard.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemberDashboard'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /members/{member_id}/history:
+    parameters:
+      - $ref: '#/components/parameters/MemberId'
+    get:
+      tags: [Dashboard]
+      operationId: getMemberHistory
+      summary: A member's borrowing history, as seen by a librarian
+      x-required-role: librarian
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Offset'
+      responses:
+        '200':
+          description: Returned loans, newest first.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LoanHistoryPage'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /me/dashboard:
+    get:
+      tags: [Dashboard]
+      operationId: getMyDashboard
+      summary: Own dashboard
+      description: |
+        Borrowed books with due dates, open reservations, borrowing status and any pending contact change.
+        Librarians have no member profile, so they get 403 `FORBIDDEN`.
+      x-required-role: member
+      responses:
+        '200':
+          description: The dashboard.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemberDashboard'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /me/history:
+    get:
+      tags: [Dashboard]
+      operationId: getMyHistory
+      summary: Own borrowing history
+      x-required-role: member
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Offset'
+      responses:
+        '200':
+          description: Returned loans, newest first.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LoanHistoryPage'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  # ------------------------------------------------------- Contact changes
+  /me/contact-changes:
+    post:
+      tags: [Contact changes]
+      operationId: submitContactChange
+      summary: Request a change to own contact details
+      description: |
+        Nothing changes until a librarian approves. A member has at most one pending request; a second one
+        returns 409 `CONTACT_CHANGE_PENDING` and they must cancel the first. Sending only unchanged values
+        returns 409 `NO_CHANGES`. The name cannot be changed (R12a).
+      x-required-role: member
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ContactChangeCreate'
+      responses:
+        '201':
+          description: Request submitted.
+          headers:
+            Location:
+              $ref: '#/components/headers/Location'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ContactChangeRead'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+
+  /contact-changes:
+    get:
+      tags: [Contact changes]
+      operationId: listContactChanges
+      summary: List contact change requests
+      description: |
+        Librarians see all requests and `status` defaults to `PENDING`. Members see only their own, with no
+        default filter; for members `member_id` is ignored.
+      x-required-role: any
+      parameters:
+        - name: status
+          in: query
+          schema:
+            $ref: '#/components/schemas/ContactChangeStatus'
+        - name: member_id
+          in: query
+          description: Librarian only.
+          schema:
+            type: string
+            format: uuid
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Offset'
+      responses:
+        '200':
+          description: A page of requests.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ContactChangePage'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+
+  /contact-changes/{request_id}/cancel:
+    parameters:
+      - $ref: '#/components/parameters/ContactChangeId'
+    post:
+      tags: [Contact changes]
+      operationId: cancelContactChange
+      summary: Cancel own pending request
+      description: Only the member who made the request can cancel it, and only while it is `PENDING` (409 `CONTACT_CHANGE_NOT_PENDING` otherwise).
+      x-required-role: member
+      responses:
+        '200':
+          description: Request cancelled.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ContactChangeRead'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+
+  /contact-changes/{request_id}/approve:
+    parameters:
+      - $ref: '#/components/parameters/ContactChangeId'
+    post:
+      tags: [Contact changes]
+      operationId: approveContactChange
+      summary: Approve a pending request
+      description: |
+        Applies the proposed values to the member. Email uniqueness is checked again (409 `EMAIL_EXISTS`). If
+        the email changes, the member's sessions are revoked. The member is notified (mocked email).
+      x-required-role: librarian
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ContactChangeDecision'
+      responses:
+        '200':
+          description: Request approved.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ContactChangeRead'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+
+  /contact-changes/{request_id}/reject:
+    parameters:
+      - $ref: '#/components/parameters/ContactChangeId'
+    post:
+      tags: [Contact changes]
+      operationId: rejectContactChange
+      summary: Reject a pending request
+      description: A reason is required. The member is notified (mocked email).
+      x-required-role: librarian
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ContactChangeRejection'
+      responses:
+        '200':
+          description: Request rejected.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ContactChangeRead'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+
+  # ----------------------------------------------------------------- Loans
+  /loans:
+    get:
+      tags: [Loans]
+      operationId: listLoans
+      summary: List loans
+      description: Members see only their own loans; `member_id` is ignored for them.
+      x-required-role: any
+      parameters:
+        - name: member_id
+          in: query
+          description: Librarian only.
+          schema:
+            type: string
+            format: uuid
+        - name: book_id
+          in: query
+          schema:
+            type: string
+            format: uuid
+        - name: status
+          in: query
+          schema:
+            $ref: '#/components/schemas/LoanStatus'
+        - name: overdue
+          in: query
+          schema:
+            type: boolean
+        - name: due_on_or_before
+          in: query
+          schema:
+            type: string
+            format: date
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Offset'
+      responses:
+        '200':
+          description: A page of loans.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LoanPage'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+    post:
+      tags: [Loans]
+      operationId: issueLoan
+      summary: Issue a copy to a member
+      description: |
+        The due date is the issue date plus 31 days (R1). Refused when the member is not active
+        (`MEMBER_NOT_ACTIVE`), already has 5 active loans (`LOAN_LIMIT_REACHED`) or has any overdue loan
+        (`MEMBER_HAS_OVERDUE`). The copy must be `AVAILABLE`, or on the hold shelf for this member
+        (`COPY_NOT_AVAILABLE`, `COPY_RESERVED_FOR_OTHER`) (R4).
+      x-required-role: librarian
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoanIssue'
+      responses:
+        '201':
+          description: Loan created.
+          headers:
+            Location:
+              $ref: '#/components/headers/Location'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LoanRead'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+
+  /loans/return:
+    post:
+      tags: [Loans]
+      operationId: returnLoan
+      summary: Return a copy
+      description: |
+        Identified by the scanned barcode. If a reservation is waiting, the copy goes to the hold shelf for
+        the first person in the queue, who is notified (R6); otherwise it becomes available. Returns 409
+        `LOAN_NOT_ACTIVE` if the copy is not on loan.
+      x-required-role: librarian
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoanReturn'
+      responses:
+        '200':
+          description: Copy returned.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReturnResult'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+
+  /loans/{loan_id}:
+    parameters:
+      - $ref: '#/components/parameters/LoanId'
+    get:
+      tags: [Loans]
+      operationId: getLoan
+      summary: Get a loan with its version history
+      description: Members get 404 for loans that are not theirs.
+      x-required-role: any
+      responses:
+        '200':
+          description: The loan.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LoanDetail'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /loans/{loan_id}/renew:
+    parameters:
+      - $ref: '#/components/parameters/LoanId'
+    post:
+      tags: [Loans]
+      operationId: renewLoan
+      summary: Renew a loan
+      description: |
+        Adds a new loan version with the new due date (R7). Allowed only on or before the due date, up to 2
+        renewals, with no waiting reservation for the book, and while the member is active and has no
+        overdue loan. The new due date is the renewal date plus 31 days. `expected_version` makes a
+        double-click safe: the second request gets 409 `VERSION_CONFLICT`. Members renew their own loans;
+        librarians can renew any.
+      x-required-role: any
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoanRenew'
+      responses:
+        '200':
+          description: Loan renewed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LoanRead'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+
+  # ---------------------------------------------------------- Reservations
+  /reservations:
+    get:
+      tags: [Reservations]
+      operationId: listReservations
+      summary: List reservations
+      description: Members see only their own, without the copy.
+      x-required-role: any
+      parameters:
+        - name: member_id
+          in: query
+          description: Librarian only.
+          schema:
+            type: string
+            format: uuid
+        - name: book_id
+          in: query
+          schema:
+            type: string
+            format: uuid
+        - name: status
+          in: query
+          schema:
+            $ref: '#/components/schemas/ReservationStatus'
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Offset'
+      responses:
+        '200':
+          description: A page of reservations.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReservationPage'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+    post:
+      tags: [Reservations]
+      operationId: createReservation
+      summary: Reserve a book
+      description: |
+        Allowed only when no copy is available (409 `COPIES_AVAILABLE` otherwise) and the member does not
+        already hold an open reservation (`DUPLICATE_RESERVATION`) or an active loan (`ALREADY_BORROWED`) for
+        the book (R5). Members always reserve for themselves; `member_id` is for librarians.
+      x-required-role: any
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReservationCreate'
+      responses:
+        '201':
+          description: Reservation created.
+          headers:
+            Location:
+              $ref: '#/components/headers/Location'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReservationRead'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+
+  /reservations/{reservation_id}/cancel:
+    parameters:
+      - $ref: '#/components/parameters/ReservationId'
+    post:
+      tags: [Reservations]
+      operationId: cancelReservation
+      summary: Cancel a reservation
+      description: |
+        Members cancel their own; librarians can cancel any. If the reservation was `READY`, the held copy
+        passes to the next person in the queue, or becomes available. Only `WAITING` or `READY` reservations
+        can be cancelled (409 `RESERVATION_NOT_OPEN` otherwise).
+      x-required-role: any
+      responses:
+        '200':
+          description: Reservation cancelled.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReservationRead'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+
+  # ---------------------------------------------------------------- System
+  /system/dues-report:
+    get:
+      tags: [System]
+      operationId: getDuesReport
+      summary: Pending dues on book return
+      description: The same content the daily report email carries (overdue and due today).
+      x-required-role: librarian
+      parameters:
+        - name: report_date
+          in: query
+          description: Defaults to today in the library timezone.
+          schema:
+            type: string
+            format: date
+      responses:
+        '200':
+          description: The report.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DuesReport'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+
+  /system/notifications:
+    get:
+      tags: [System]
+      operationId: listNotifications
+      summary: Notification outbox
+      description: Email is mocked, so this is where you see exactly what would have been sent.
+      x-required-role: librarian
+      parameters:
+        - name: kind
+          in: query
+          schema:
+            $ref: '#/components/schemas/NotificationKind'
+        - name: status
+          in: query
+          schema:
+            $ref: '#/components/schemas/NotificationStatus'
+        - name: recipient_email
+          in: query
+          schema:
+            type: string
+            maxLength: 254
+        - name: sent_from
+          in: query
+          schema:
+            type: string
+            format: date-time
+        - name: sent_to
+          in: query
+          schema:
+            type: string
+            format: date-time
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Offset'
+      responses:
+        '200':
+          description: A page of notifications.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NotificationPage'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+
+  /system/notifications/{notification_id}/resend:
+    parameters:
+      - $ref: '#/components/parameters/NotificationId'
+    post:
+      tags: [System]
+      operationId: resendNotification
+      summary: Resend a failed notification
+      description: |
+        Only for notifications in `FAILED` (409 `NOTIFICATION_NOT_FAILED` otherwise) (R14). The send is
+        repeated on the same row, so no duplicate is created. If it fails again, the row stays `FAILED` and
+        `attempts` increases.
+      x-required-role: librarian
+      responses:
+        '200':
+          description: The notification after the resend attempt.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NotificationRead'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+
+  /system/notification-failures:
+    get:
+      tags: [System]
+      operationId: getNotificationFailures
+      summary: Alert for failed notifications
+      description: Shown on the librarian dashboard until each failed notification is resent successfully (R14).
+      x-required-role: librarian
+      responses:
+        '200':
+          description: Count and the latest failures.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NotificationFailureAlert'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /system/job-runs:
+    get:
+      tags: [System]
+      operationId: listJobRuns
+      summary: History of scheduled and manual job runs
+      x-required-role: librarian
+      parameters:
+        - name: job_name
+          in: query
+          schema:
+            $ref: '#/components/schemas/JobName'
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Offset'
+      responses:
+        '200':
+          description: A page of job runs.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JobRunPage'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+
+  /system/jobs/{job_name}/run:
+    parameters:
+      - name: job_name
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/JobName'
+    post:
+      tags: [System]
+      operationId: runJob
+      summary: Run a job manually
+      description: |
+        Uses the same duplicate protection as the scheduler. A job that already ran for the date returns the
+        existing run and sends nothing twice.
+      x-required-role: librarian
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/JobRunRequest'
+      responses:
+        '200':
+          description: The job run.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JobRunRead'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Access token from `POST /auth/login`. Valid for 30 minutes; no refresh.
+
+  headers:
+    Location:
+      description: URL of the created resource.
+      schema:
+        type: string
+        format: uri-reference
+
+  parameters:
+    Limit:
+      name: limit
+      in: query
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 20
+    Offset:
+      name: offset
+      in: query
+      schema:
+        type: integer
+        minimum: 0
+        default: 0
+    BookId:
+      name: book_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    CopyId:
+      name: copy_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    MemberId:
+      name: member_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    LoanId:
+      name: loan_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    ReservationId:
+      name: reservation_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    ContactChangeId:
+      name: request_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    NotificationId:
+      name: notification_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+
+  responses:
+    Unauthorized:
+      description: >-
+        Not signed in, session expired or revoked, or wrong credentials (`INVALID_CREDENTIALS`,
+        `SESSION_EXPIRED`, `SESSION_REVOKED`, `TOKEN_INVALID`).
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          example:
+            type: https://library.local/problems/session-expired
+            title: Session expired
+            status: 401
+            detail: Your session ended 30 minutes after login. Please sign in again.
+            code: SESSION_EXPIRED
+    Forbidden:
+      description: Wrong role (`FORBIDDEN`) or deactivated account (`ACCOUNT_INACTIVE`).
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    NotFound:
+      description: Unknown id or barcode, or another member's resource (`NOT_FOUND`).
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    Conflict:
+      description: >-
+        The request is valid but the current state does not allow it. `code` says why; see `ErrorCode`.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          example:
+            type: https://library.local/problems/loan-limit-reached
+            title: Loan limit reached
+            status: 409
+            detail: The member already has 5 active loans.
+            code: LOAN_LIMIT_REACHED
+    ValidationError:
+      description: The request is malformed (`VALIDATION_ERROR`); `errors` lists the fields.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          example:
+            type: https://library.local/problems/validation-error
+            title: Validation error
+            status: 422
+            detail: One or more fields are invalid.
+            code: VALIDATION_ERROR
+            errors:
+              - field: isbn
+                message: Invalid ISBN checksum.
+
+  schemas:
+    # ------------------------------------------------------------- common
+    HealthStatus:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [ok]
+
+    Problem:
+      type: object
+      description: RFC 9457 problem details.
+      required: [type, title, status, detail, code]
+      properties:
+        type:
+          type: string
+          format: uri
+        title:
+          type: string
+        status:
+          type: integer
+          minimum: 400
+          maximum: 599
+        detail:
+          type: string
+        code:
+          $ref: '#/components/schemas/ErrorCode'
+        errors:
+          type: array
+          description: Only for 422.
+          items:
+            $ref: '#/components/schemas/FieldError'
+
+    FieldError:
+      type: object
+      required: [field, message]
+      properties:
+        field:
+          type: string
+        message:
+          type: string
+
+    ErrorCode:
+      type: string
+      enum:
+        - INVALID_CREDENTIALS
+        - SESSION_EXPIRED
+        - SESSION_REVOKED
+        - TOKEN_INVALID
+        - FORBIDDEN
+        - ACCOUNT_INACTIVE
+        - NOT_FOUND
+        - VERSION_CONFLICT
+        - ISBN_EXISTS
+        - BARCODE_EXISTS
+        - EMAIL_EXISTS
+        - CURRENT_PASSWORD_INCORRECT
+        - MEMBER_NOT_ACTIVE
+        - LOAN_LIMIT_REACHED
+        - MEMBER_HAS_OVERDUE
+        - COPY_NOT_AVAILABLE
+        - COPY_RESERVED_FOR_OTHER
+        - LOAN_OVERDUE
+        - RENEWAL_LIMIT_REACHED
+        - BOOK_HAS_WAITING_RESERVATIONS
+        - LOAN_NOT_ACTIVE
+        - COPIES_AVAILABLE
+        - DUPLICATE_RESERVATION
+        - ALREADY_BORROWED
+        - BOOK_ARCHIVED
+        - RESERVATION_NOT_OPEN
+        - COPY_NOT_WITHDRAWABLE
+        - INVALID_STATUS_TRANSITION
+        - MEMBER_HAS_ACTIVE_LOANS
+        - BOOK_IN_USE
+        - CONTACT_CHANGE_PENDING
+        - CONTACT_CHANGE_NOT_PENDING
+        - NO_CHANGES
+        - NOTIFICATION_NOT_FAILED
+        - VALIDATION_ERROR
+
+    PageMeta:
+      type: object
+      required: [total, limit, offset]
+      properties:
+        total:
+          type: integer
+          minimum: 0
+          description: Total matching rows.
+        limit:
+          type: integer
+          minimum: 1
+          maximum: 100
+        offset:
+          type: integer
+          minimum: 0
+
+    # ------------------------------------------------------ shared scalars
+    Email:
+      type: string
+      format: email
+      maxLength: 254
+      description: Stored lower-case.
+    Phone:
+      type: string
+      pattern: '^\+?[1-9][0-9]{6,14}$'
+      description: E.164 style.
+    Isbn13:
+      type: string
+      pattern: '^[0-9]{13}$'
+      description: ISBN-13, digits only.
+    IsbnInput:
+      type: string
+      pattern: '^[0-9Xx -]{10,17}$'
+      description: >-
+        ISBN-10 or ISBN-13; hyphens and spaces allowed. The checksum is verified (422 `VALIDATION_ERROR`).
+        Stored and returned as ISBN-13 digits.
+    Barcode:
+      type: string
+      pattern: '^[A-Z0-9-]{4,32}$'
+    BarcodeInput:
+      type: string
+      pattern: '^[A-Za-z0-9-]{4,32}$'
+      description: Upper-cased on input.
+    MembershipNo:
+      type: string
+      pattern: '^M-[0-9]{6}$'
+      description: Generated, for example `M-000123`.
+    Password:
+      type: string
+      minLength: 12
+      maxLength: 128
+      writeOnly: true
+
+    # --------------------------------------------------------------- enums
+    Role:
+      type: string
+      enum: [librarian, member]
+    CopyStatus:
+      type: string
+      enum: [AVAILABLE, ON_LOAN, ON_HOLD_SHELF, LOST, WITHDRAWN]
+    CopyStatusTarget:
+      type: string
+      description: Statuses a librarian may set directly. `AVAILABLE` means the copy was found again.
+      enum: [WITHDRAWN, LOST, AVAILABLE]
+    MemberStatus:
+      type: string
+      enum: [ACTIVE, SUSPENDED, CLOSED]
+    LoanStatus:
+      type: string
+      enum: [ACTIVE, RETURNED]
+    LoanVersionKind:
+      type: string
+      enum: [ISSUE, RENEWAL]
+    ReservationStatus:
+      type: string
+      enum: [WAITING, READY, FULFILLED, CANCELLED, EXPIRED]
+    ContactChangeStatus:
+      type: string
+      enum: [PENDING, APPROVED, REJECTED, CANCELLED]
+    ContactField:
+      type: string
+      enum: [email, phone, address]
+    NotificationKind:
+      type: string
+      enum: [OVERDUE_REMINDER, DUES_REPORT, RESERVATION_READY, CONTACT_CHANGE_DECIDED]
+    NotificationStatus:
+      type: string
+      enum: [SENT, FAILED]
+    JobName:
+      type: string
+      enum: [overdue_reminders, daily_dues_report, expire_reservations, purge_sessions]
+    JobStatus:
+      type: string
+      enum: [RUNNING, SUCCEEDED, FAILED]
+    RemovalOutcome:
+      type: string
+      enum: [DELETED, ARCHIVED]
+    BorrowBlockedReason:
+      type: string
+      enum: [MEMBER_NOT_ACTIVE, LOAN_LIMIT_REACHED, MEMBER_HAS_OVERDUE]
+    RenewBlockedReason:
+      type: string
+      description: Checked in this order; the first that applies is reported.
+      enum:
+        - LOAN_NOT_ACTIVE
+        - MEMBER_NOT_ACTIVE
+        - LOAN_OVERDUE
+        - MEMBER_HAS_OVERDUE
+        - RENEWAL_LIMIT_REACHED
+        - BOOK_HAS_WAITING_RESERVATIONS
+
+    # ---------------------------------------------------------- references
+    BookRef:
+      type: object
+      required: [id, isbn, title, author]
+      properties:
+        id: {type: string, format: uuid}
+        isbn: {$ref: '#/components/schemas/Isbn13'}
+        title: {type: string}
+        author: {type: string}
+    CopyRef:
+      type: object
+      required: [id, barcode]
+      properties:
+        id: {type: string, format: uuid}
+        barcode: {$ref: '#/components/schemas/Barcode'}
+    MemberRef:
+      type: object
+      required: [id, membership_no, full_name]
+      properties:
+        id: {type: string, format: uuid}
+        membership_no: {$ref: '#/components/schemas/MembershipNo'}
+        full_name: {type: string}
+    UserRef:
+      type: object
+      required: [id, email, role]
+      properties:
+        id: {type: string, format: uuid}
+        email: {$ref: '#/components/schemas/Email'}
+        role: {$ref: '#/components/schemas/Role'}
+
+    # ---------------------------------------------------------------- auth
+    LoginRequest:
+      type: object
+      additionalProperties: false
+      required: [email, password]
+      properties:
+        email: {$ref: '#/components/schemas/Email'}
+        password:
+          type: string
+          minLength: 1
+          maxLength: 128
+          writeOnly: true
+    TokenResponse:
+      type: object
+      required: [access_token, token_type, expires_in, expires_at]
+      properties:
+        access_token: {type: string}
+        token_type:
+          type: string
+          enum: [bearer]
+        expires_in:
+          type: integer
+          minimum: 1
+          description: >-
+            Seconds until the session ends. 1800 (30 minutes) with the default settings. The session cannot
+            be extended.
+        expires_at: {type: string, format: date-time}
+    CurrentUser:
+      type: object
+      required: [id, email, role, member_id, full_name, session_expires_at]
+      properties:
+        id: {type: string, format: uuid}
+        email: {$ref: '#/components/schemas/Email'}
+        role: {$ref: '#/components/schemas/Role'}
+        member_id:
+          type: [string, 'null']
+          format: uuid
+          description: Null for librarians.
+        full_name:
+          type: [string, 'null']
+          description: The member's name; null for librarians, who have no member profile.
+        session_expires_at: {type: string, format: date-time}
+    PasswordChange:
+      type: object
+      additionalProperties: false
+      required: [current_password, new_password]
+      properties:
+        current_password:
+          type: string
+          minLength: 1
+          maxLength: 128
+          writeOnly: true
+        new_password:
+          allOf:
+            - $ref: '#/components/schemas/Password'
+          description: Must differ from the current password (otherwise 422).
+
+    # ----------------------------------------------------------- inventory
+    BookCreate:
+      type: object
+      additionalProperties: false
+      required: [isbn, title, author]
+      properties:
+        isbn: {$ref: '#/components/schemas/IsbnInput'}
+        title: {type: string, minLength: 1, maxLength: 300}
+        author: {type: string, minLength: 1, maxLength: 200}
+        publisher: {type: string, maxLength: 200}
+        published_year:
+          type: integer
+          minimum: 1450
+          description: Up to the current year (checked by the server).
+        initial_copies:
+          type: integer
+          minimum: 0
+          maximum: 100
+          default: 1
+          description: Copies get generated barcodes.
+    BookUpdate:
+      type: object
+      additionalProperties: false
+      minProperties: 2
+      required: [version]
+      properties:
+        version: {type: integer, minimum: 1}
+        isbn: {$ref: '#/components/schemas/IsbnInput'}
+        title: {type: string, minLength: 1, maxLength: 300}
+        author: {type: string, minLength: 1, maxLength: 200}
+        publisher: {type: [string, 'null'], maxLength: 200}
+        published_year:
+          type: [integer, 'null']
+          minimum: 1450
+    BookSummary:
+      type: object
+      required: [id, isbn, title, author, total_copies, available_copies, is_archived]
+      properties:
+        id: {type: string, format: uuid}
+        isbn: {$ref: '#/components/schemas/Isbn13'}
+        title: {type: string}
+        author: {type: string}
+        total_copies:
+          type: integer
+          minimum: 0
+          description: Derived. Excludes withdrawn copies.
+        available_copies:
+          type: integer
+          minimum: 0
+          description: Derived.
+        is_archived: {type: boolean}
+    BookRead:
+      allOf:
+        - $ref: '#/components/schemas/BookSummary'
+        - type: object
+          required: [publisher, published_year, waiting_reservations, version, created_at, updated_at]
+          properties:
+            publisher: {type: [string, 'null']}
+            published_year: {type: [integer, 'null']}
+            waiting_reservations:
+              type: integer
+              minimum: 0
+              description: Derived.
+            version: {type: integer, minimum: 1}
+            created_at: {type: string, format: date-time}
+            updated_at: {type: string, format: date-time}
+    RemovalResult:
+      type: object
+      required: [outcome]
+      properties:
+        outcome: {$ref: '#/components/schemas/RemovalOutcome'}
+    CopyCreate:
+      type: object
+      additionalProperties: false
+      properties:
+        barcode:
+          allOf:
+            - $ref: '#/components/schemas/BarcodeInput'
+          description: Generated if omitted.
+        acquired_on:
+          type: string
+          format: date
+          description: Defaults to today.
+    CopyStatusChange:
+      type: object
+      additionalProperties: false
+      required: [status]
+      properties:
+        status: {$ref: '#/components/schemas/CopyStatusTarget'}
+        note: {type: string, maxLength: 500}
+    CopyLoanInfo:
+      type: object
+      required: [loan_id, member, due_date, is_overdue]
+      properties:
+        loan_id: {type: string, format: uuid}
+        member: {$ref: '#/components/schemas/MemberRef'}
+        due_date: {type: string, format: date}
+        is_overdue: {type: boolean}
+    CopyRead:
+      type: object
+      required: [id, book, barcode, status, acquired_on]
+      properties:
+        id: {type: string, format: uuid}
+        book: {$ref: '#/components/schemas/BookRef'}
+        barcode: {$ref: '#/components/schemas/Barcode'}
+        status: {$ref: '#/components/schemas/CopyStatus'}
+        acquired_on: {type: string, format: date}
+        current_loan:
+          allOf:
+            - $ref: '#/components/schemas/CopyLoanInfo'
+          description: Present only while `ON_LOAN`.
+        held_for:
+          allOf:
+            - $ref: '#/components/schemas/MemberRef'
+          description: Present only while `ON_HOLD_SHELF`.
+
+    # ------------------------------------------------------------- members
+    MemberEnrol:
+      type: object
+      additionalProperties: false
+      required: [full_name, email, initial_password]
+      properties:
+        full_name:
+          type: string
+          minLength: 1
+          maxLength: 200
+          description: Set at enrolment only; it cannot be changed in v1 (R12a).
+        email: {$ref: '#/components/schemas/Email'}
+        phone: {$ref: '#/components/schemas/Phone'}
+        address: {type: string, maxLength: 500}
+        initial_password:
+          allOf:
+            - $ref: '#/components/schemas/Password'
+          description: The librarian gives it to the member, who can change it with `POST /auth/password`.
+    MemberContactUpdate:
+      type: object
+      additionalProperties: false
+      minProperties: 2
+      required: [version]
+      description: There is no name field (R12a).
+      properties:
+        version: {type: integer, minimum: 1}
+        email: {$ref: '#/components/schemas/Email'}
+        phone:
+          oneOf:
+            - $ref: '#/components/schemas/Phone'
+            - type: 'null'
+        address: {type: [string, 'null'], maxLength: 500}
+    MemberStatusChange:
+      type: object
+      additionalProperties: false
+      required: [version, status]
+      properties:
+        version: {type: integer, minimum: 1}
+        status: {$ref: '#/components/schemas/MemberStatus'}
+        reason: {type: string, maxLength: 500}
+    MemberSummary:
+      type: object
+      required: [id, membership_no, full_name, email, status, active_loans, has_overdue]
+      properties:
+        id: {type: string, format: uuid}
+        membership_no: {$ref: '#/components/schemas/MembershipNo'}
+        full_name: {type: string}
+        email: {$ref: '#/components/schemas/Email'}
+        status: {$ref: '#/components/schemas/MemberStatus'}
+        active_loans: {type: integer, minimum: 0}
+        has_overdue: {type: boolean}
+    MemberRead:
+      allOf:
+        - $ref: '#/components/schemas/MemberSummary'
+        - type: object
+          required: [phone, address, enrolled_on, version, created_at, updated_at]
+          properties:
+            phone:
+              oneOf:
+                - $ref: '#/components/schemas/Phone'
+                - type: 'null'
+            address: {type: [string, 'null']}
+            enrolled_on: {type: string, format: date}
+            version: {type: integer, minimum: 1}
+            created_at: {type: string, format: date-time}
+            updated_at: {type: string, format: date-time}
+
+    # ------------------------------------------------------ contact changes
+    ContactChangeCreate:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      description: >-
+        At least one field, and each must differ from the current value. There is no name field (R12a).
+      properties:
+        email: {$ref: '#/components/schemas/Email'}
+        phone:
+          oneOf:
+            - $ref: '#/components/schemas/Phone'
+            - type: 'null'
+        address: {type: [string, 'null'], maxLength: 500}
+    ContactChangeDecision:
+      type: object
+      additionalProperties: false
+      properties:
+        reason: {type: string, maxLength: 500}
+    ContactChangeRejection:
+      type: object
+      additionalProperties: false
+      required: [reason]
+      properties:
+        reason: {type: string, minLength: 1, maxLength: 500}
+    FieldChange:
+      type: object
+      required: [field, current_value, proposed_value]
+      properties:
+        field: {$ref: '#/components/schemas/ContactField'}
+        current_value:
+          type: [string, 'null']
+          description: The live value now, which may differ from the value when the request was made.
+        proposed_value:
+          type: [string, 'null']
+    ContactChangeRead:
+      type: object
+      required: [id, member, status, changes, requested_at]
+      properties:
+        id: {type: string, format: uuid}
+        member: {$ref: '#/components/schemas/MemberRef'}
+        status: {$ref: '#/components/schemas/ContactChangeStatus'}
+        changes:
+          type: array
+          items: {$ref: '#/components/schemas/FieldChange'}
+        requested_at: {type: string, format: date-time}
+        decided_by: {$ref: '#/components/schemas/UserRef'}
+        decided_at: {type: string, format: date-time}
+        decision_reason: {type: string}
+
+    # ----------------------------------------------------------- circulation
+    LoanIssue:
+      type: object
+      additionalProperties: false
+      required: [member_id, copy_barcode]
+      properties:
+        member_id: {type: string, format: uuid}
+        copy_barcode: {$ref: '#/components/schemas/BarcodeInput'}
+    LoanReturn:
+      type: object
+      additionalProperties: false
+      required: [copy_barcode]
+      properties:
+        copy_barcode: {$ref: '#/components/schemas/BarcodeInput'}
+    LoanRenew:
+      type: object
+      additionalProperties: false
+      required: [expected_version]
+      properties:
+        expected_version:
+          type: integer
+          minimum: 1
+          description: The loan's `current_version` as the user saw it.
+    LoanRead:
+      type: object
+      required:
+        - id
+        - member
+        - book
+        - copy
+        - status
+        - issued_at
+        - due_date
+        - returned_at
+        - current_version
+        - renewals_used
+        - renewals_remaining
+        - is_overdue
+        - days_overdue
+        - can_renew
+        - renew_blocked_reason
+      properties:
+        id: {type: string, format: uuid}
+        member: {$ref: '#/components/schemas/MemberRef'}
+        book: {$ref: '#/components/schemas/BookRef'}
+        copy: {$ref: '#/components/schemas/CopyRef'}
+        status: {$ref: '#/components/schemas/LoanStatus'}
+        issued_at: {type: string, format: date-time}
+        due_date:
+          type: string
+          format: date
+          description: Current due date (latest version).
+        returned_at:
+          type: [string, 'null']
+          format: date-time
+        current_version:
+          type: integer
+          minimum: 1
+          description: 1 at issue, plus 1 per renewal.
+        renewals_used:
+          type: integer
+          minimum: 0
+          description: '`current_version - 1`. At most `MAX_RENEWALS` (2 by default).'
+        renewals_remaining:
+          type: integer
+          minimum: 0
+          description: '`MAX_RENEWALS` (2 by default) minus `renewals_used`.'
+        is_overdue: {type: boolean}
+        days_overdue: {type: integer, minimum: 0}
+        can_renew:
+          type: boolean
+          description: Computed with the same rule as renewal (R7), so the UI can show or hide the button.
+        renew_blocked_reason:
+          oneOf:
+            - $ref: '#/components/schemas/RenewBlockedReason'
+            - type: 'null'
+    LoanVersionRead:
+      type: object
+      required: [version_no, kind, due_date, created_at, performed_by]
+      properties:
+        version_no: {type: integer, minimum: 1}
+        kind: {$ref: '#/components/schemas/LoanVersionKind'}
+        due_date: {type: string, format: date}
+        created_at: {type: string, format: date-time}
+        performed_by: {$ref: '#/components/schemas/UserRef'}
+    LoanDetail:
+      allOf:
+        - $ref: '#/components/schemas/LoanRead'
+        - type: object
+          required: [versions]
+          properties:
+            versions:
+              type: array
+              description: Oldest first. Never modified after creation.
+              items: {$ref: '#/components/schemas/LoanVersionRead'}
+    ReservationReady:
+      type: object
+      required: [reservation_id, member, pickup_deadline]
+      properties:
+        reservation_id: {type: string, format: uuid}
+        member: {$ref: '#/components/schemas/MemberRef'}
+        pickup_deadline: {type: string, format: date-time}
+    ReturnResult:
+      type: object
+      required: [loan, copy_status]
+      properties:
+        loan: {$ref: '#/components/schemas/LoanRead'}
+        copy_status:
+          type: string
+          enum: [AVAILABLE, ON_HOLD_SHELF]
+        reservation_ready:
+          allOf:
+            - $ref: '#/components/schemas/ReservationReady'
+          description: Present only when the copy went to the hold shelf.
+
+    # ---------------------------------------------------------- reservations
+    ReservationCreate:
+      type: object
+      additionalProperties: false
+      required: [book_id]
+      properties:
+        book_id: {type: string, format: uuid}
+        member_id:
+          type: string
+          format: uuid
+          description: Librarians only. Members always reserve for themselves; a member who sends it gets 403.
+    ReservationRead:
+      type: object
+      required: [id, book, member, status, reserved_at]
+      properties:
+        id: {type: string, format: uuid}
+        book: {$ref: '#/components/schemas/BookRef'}
+        member: {$ref: '#/components/schemas/MemberRef'}
+        status: {$ref: '#/components/schemas/ReservationStatus'}
+        reserved_at: {type: string, format: date-time}
+        queue_position:
+          type: integer
+          minimum: 1
+          description: Only while `WAITING`; 1 is next.
+        ready_at: {type: string, format: date-time}
+        pickup_deadline: {type: string, format: date-time}
+        copy:
+          allOf:
+            - $ref: '#/components/schemas/CopyRef'
+          description: Only while `READY`, and only for librarians.
+
+    # ------------------------------------------------------------ dashboard
+    BorrowingStatus:
+      type: object
+      required: [active_loans, max_active_loans, overdue_loans, can_borrow, borrow_blocked_reason]
+      properties:
+        active_loans: {type: integer, minimum: 0}
+        max_active_loans:
+          type: integer
+          minimum: 1
+          description: '`MAX_ACTIVE_LOANS`; 5 by default.'
+        overdue_loans: {type: integer, minimum: 0}
+        can_borrow: {type: boolean}
+        borrow_blocked_reason:
+          oneOf:
+            - $ref: '#/components/schemas/BorrowBlockedReason'
+            - type: 'null'
+    DashboardLoan:
+      type: object
+      required:
+        - loan_id
+        - book
+        - issued_at
+        - due_date
+        - days_until_due
+        - is_overdue
+        - renewals_remaining
+        - can_renew
+        - renew_blocked_reason
+      properties:
+        loan_id: {type: string, format: uuid}
+        book: {$ref: '#/components/schemas/BookRef'}
+        issued_at: {type: string, format: date-time}
+        due_date: {type: string, format: date}
+        days_until_due:
+          type: integer
+          description: Negative when overdue.
+        is_overdue: {type: boolean}
+        renewals_remaining: {type: integer, minimum: 0}
+        can_renew: {type: boolean}
+        renew_blocked_reason:
+          oneOf:
+            - $ref: '#/components/schemas/RenewBlockedReason'
+            - type: 'null'
+    LoanHistoryItem:
+      type: object
+      required: [loan_id, book, issued_at, returned_at, final_due_date, renewals_used, returned_late]
+      properties:
+        loan_id: {type: string, format: uuid}
+        book: {$ref: '#/components/schemas/BookRef'}
+        issued_at: {type: string, format: date-time}
+        returned_at: {type: string, format: date-time}
+        final_due_date: {type: string, format: date}
+        renewals_used: {type: integer, minimum: 0}
+        returned_late: {type: boolean}
+    MemberDashboard:
+      type: object
+      required: [member, borrowing, current_loans, reservations]
+      properties:
+        member: {$ref: '#/components/schemas/MemberSummary'}
+        borrowing: {$ref: '#/components/schemas/BorrowingStatus'}
+        current_loans:
+          type: array
+          description: Soonest due first.
+          items: {$ref: '#/components/schemas/DashboardLoan'}
+        reservations:
+          type: array
+          description: Open reservations only (`WAITING` or `READY`).
+          items: {$ref: '#/components/schemas/ReservationRead'}
+        pending_contact_change:
+          allOf:
+            - $ref: '#/components/schemas/ContactChangeRead'
+          description: Present only while a request is pending.
+
+    # --------------------------------------------------------------- system
+    DueItem:
+      type: object
+      required: [loan_id, member, member_email, member_phone, book, copy, due_date, days_overdue, reminders_sent]
+      properties:
+        loan_id: {type: string, format: uuid}
+        member: {$ref: '#/components/schemas/MemberRef'}
+        member_email: {$ref: '#/components/schemas/Email'}
+        member_phone:
+          oneOf:
+            - $ref: '#/components/schemas/Phone'
+            - type: 'null'
+        book: {$ref: '#/components/schemas/BookRef'}
+        copy: {$ref: '#/components/schemas/CopyRef'}
+        due_date: {type: string, format: date}
+        days_overdue: {type: integer, minimum: 0}
+        reminders_sent: {type: integer, minimum: 0}
+    DuesTotals:
+      type: object
+      required: [overdue_loans, overdue_members, due_today]
+      properties:
+        overdue_loans: {type: integer, minimum: 0}
+        overdue_members: {type: integer, minimum: 0}
+        due_today: {type: integer, minimum: 0}
+    DuesReport:
+      type: object
+      required: [report_date, generated_at, overdue, due_today, totals]
+      properties:
+        report_date: {type: string, format: date}
+        generated_at: {type: string, format: date-time}
+        overdue:
+          type: array
+          description: Most overdue first.
+          items: {$ref: '#/components/schemas/DueItem'}
+        due_today:
+          type: array
+          items: {$ref: '#/components/schemas/DueItem'}
+        totals: {$ref: '#/components/schemas/DuesTotals'}
+    NotificationRead:
+      type: object
+      required: [id, kind, recipient_email, subject, body, status, attempts, dedupe_key]
+      properties:
+        id: {type: string, format: uuid}
+        kind: {$ref: '#/components/schemas/NotificationKind'}
+        recipient_email: {$ref: '#/components/schemas/Email'}
+        subject: {type: string}
+        body: {type: string}
+        status: {$ref: '#/components/schemas/NotificationStatus'}
+        error:
+          type: string
+          description: Last failure message. Present only when `FAILED`.
+        attempts: {type: integer, minimum: 1}
+        sent_at:
+          type: string
+          format: date-time
+          description: Present only when `SENT`.
+        dedupe_key: {type: string}
+    NotificationFailureAlert:
+      type: object
+      required: [open_failures, latest]
+      properties:
+        open_failures: {type: integer, minimum: 0}
+        latest:
+          type: array
+          description: Failed notifications only, newest first, at most 10.
+          maxItems: 10
+          items: {$ref: '#/components/schemas/NotificationRead'}
+    JobRunRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        run_date:
+          type: string
+          format: date
+          description: Defaults to today in the library timezone.
+    JobRunRead:
+      type: object
+      required: [id, job_name, run_date, status, started_at, stats]
+      properties:
+        id: {type: string, format: uuid}
+        job_name: {$ref: '#/components/schemas/JobName'}
+        run_date: {type: string, format: date}
+        status: {$ref: '#/components/schemas/JobStatus'}
+        started_at: {type: string, format: date-time}
+        finished_at: {type: string, format: date-time}
+        stats:
+          type: object
+          description: Counters such as `sent` or `skipped_duplicates`.
+          additionalProperties:
+            type: integer
+
+    # ---------------------------------------------------------------- pages
+    BookSummaryPage:
+      allOf:
+        - $ref: '#/components/schemas/PageMeta'
+        - type: object
+          required: [items]
+          properties:
+            items:
+              type: array
+              items: {$ref: '#/components/schemas/BookSummary'}
+    CopyPage:
+      allOf:
+        - $ref: '#/components/schemas/PageMeta'
+        - type: object
+          required: [items]
+          properties:
+            items:
+              type: array
+              items: {$ref: '#/components/schemas/CopyRead'}
+    MemberSummaryPage:
+      allOf:
+        - $ref: '#/components/schemas/PageMeta'
+        - type: object
+          required: [items]
+          properties:
+            items:
+              type: array
+              items: {$ref: '#/components/schemas/MemberSummary'}
+    ContactChangePage:
+      allOf:
+        - $ref: '#/components/schemas/PageMeta'
+        - type: object
+          required: [items]
+          properties:
+            items:
+              type: array
+              items: {$ref: '#/components/schemas/ContactChangeRead'}
+    LoanPage:
+      allOf:
+        - $ref: '#/components/schemas/PageMeta'
+        - type: object
+          required: [items]
+          properties:
+            items:
+              type: array
+              items: {$ref: '#/components/schemas/LoanRead'}
+    LoanHistoryPage:
+      allOf:
+        - $ref: '#/components/schemas/PageMeta'
+        - type: object
+          required: [items]
+          properties:
+            items:
+              type: array
+              items: {$ref: '#/components/schemas/LoanHistoryItem'}
+    ReservationPage:
+      allOf:
+        - $ref: '#/components/schemas/PageMeta'
+        - type: object
+          required: [items]
+          properties:
+            items:
+              type: array
+              items: {$ref: '#/components/schemas/ReservationRead'}
+    NotificationPage:
+      allOf:
+        - $ref: '#/components/schemas/PageMeta'
+        - type: object
+          required: [items]
+          properties:
+            items:
+              type: array
+              items: {$ref: '#/components/schemas/NotificationRead'}
+    JobRunPage:
+      allOf:
+        - $ref: '#/components/schemas/PageMeta'
+        - type: object
+          required: [items]
+          properties:
+            items:
+              type: array
+              items: {$ref: '#/components/schemas/JobRunRead'}

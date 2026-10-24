@@ -1,0 +1,82 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "library_manager"
+version = "0.1.0"
+description = "Library Management System"
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+    "pydantic>=2.0.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-v --cov=library_manager --cov-report=term-missing"
+
+[tool.ruff]
+src = ["src", "tests"]
+line-length = 100
+target-version = "py313"
+
+[tool.ruff.lint]
+select = ["E", "F", "B", "I", "UP", "N"]
+ignore = []
+
+[tool.mypy]
+python_version = "3.13"
+mypy_path = "src"
+strict = true
+explicit_package_bases = true
+
+[tool.importlinter]
+root_package = "library_manager"
+include_external_packages = true
+
+[[tool.importlinter.contracts]]
+name = "Layer contract"
+type = "layers"
+layers = [
+    "entrypoints",
+    "api",
+    "service",
+    "repositories",
+    "events",
+    "dto",
+    "domains",
+]
+
+[[tool.importlinter.contracts]]
+name = "No imports from impl outside entrypoints"
+type = "forbidden"
+source_modules = [
+    "library_manager.api",
+    "library_manager.service",
+    "library_manager.repositories",
+    "library_manager.events",
+    "library_manager.dto",
+    "library_manager.domains",
+]
+forbidden_modules = [
+    "library_manager.service.impl",
+    "library_manager.repositories.impl",
+    "library_manager.events.impl",
+]
+
+[[tool.importlinter.contracts]]
+name = "Pure domain - no external framework imports"
+type = "forbidden"
+source_modules = [
+    "library_manager.domains",
+]
+forbidden_modules = [
+    "pydantic",
+    "sqlalchemy",
+    "fastapi",
+]
