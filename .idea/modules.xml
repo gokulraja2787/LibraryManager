@@ -2,7 +2,7 @@
 <project version="4">
   <component name="ProjectModuleManager">
     <modules>
-      <module fileurl="file://$PROJECT_DIR$/.idea/LibraryManager.iml" filepath="$PROJECT_DIR$/.idea/LibraryManager.iml" />
+      <module fileurl="file://$PROJECT_DIR$/.idea/library_manager.iml" filepath="$PROJECT_DIR$/.idea/library_manager.iml" />
     </modules>
   </component>
 </project>
