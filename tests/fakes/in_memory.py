@@ -210,8 +210,9 @@ class InMemoryUnitOfWork:
             ent = merged[key]
         except KeyError:
             raise NotFound("NOT_FOUND", f"{kind} {key} not found.") from None
-        working = self._working.get((kind, key))
-        return working if working is not None else replace(ent)
+        if (kind, key) not in self._working:
+            self._working[(kind, key)] = replace(ent)
+        return self._working[(kind, key)]
 
     def find(self, kind: str) -> list[Any]:
         return list(self._merged(kind).values())
