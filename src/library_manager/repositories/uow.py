@@ -39,6 +39,7 @@ class MembersUoW(UnitOfWork, Protocol):
     members: MemberRepository
     accounts: UserAccountRepository
     sessions: SessionRepository
+    loans: LoanRepository  # change_status counts active loans before allowing CLOSED (R12)
     contact_changes: ContactChangeRepository
 
 
