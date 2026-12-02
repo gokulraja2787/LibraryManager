@@ -48,6 +48,7 @@ class CirculationUoW(UnitOfWork, Protocol):
     copies: CopyRepository
     loans: LoanRepository
     reservations: ReservationRepository
+    books: BookRepository  # ReturnOutcome carries the book of the returned loan
 
 
 class AuthUoW(UnitOfWork, Protocol):

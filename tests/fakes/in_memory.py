@@ -366,13 +366,21 @@ class InMemoryCopyRepository(CopyRepository):
     def get(self, copy_id: UUID) -> BookCopy:
         return self._uow.read("copy", copy_id)
 
+    def get_for_update(self, copy_id: UUID) -> BookCopy:
+        self._uow.record_lock("copy", copy_id)
+        copy = self.get(copy_id)
+        self._uow.modify("copy", copy)
+        return copy
+
     def get_by_barcode_for_update(self, barcode: Barcode) -> BookCopy:
         self._uow.record_lock("copy", None)
         found = self.find_by_barcode(barcode)
         if found is None:
             raise NotFound("NOT_FOUND", f"No copy with barcode {barcode.value}.")
-        self._uow.modify("copy", found)
-        return found
+        # stage a working copy so a rollback cannot leak the mutation
+        copy = self.get(found.id)
+        self._uow.modify("copy", copy)
+        return copy
 
     def find_by_barcode(self, barcode: Barcode) -> BookCopy | None:
         for copy in self._uow.find("copy"):
@@ -475,6 +483,15 @@ class InMemoryLoanRepository(LoanRepository):
         self._uow.modify("loan", loan)
         return loan
 
+    def get_active_for_copy_for_update(self, copy_id: UUID) -> Loan | None:
+        found = self.find_active_by_copy(copy_id)
+        self._uow.record_lock("loan", found.id if found is not None else None)
+        if found is None:
+            return None
+        loan = self.get(found.id)
+        self._uow.modify("loan", loan)
+        return loan
+
     def find_active_by_copy(self, copy_id: UUID) -> Loan | None:
         for loan in self._uow.find("loan"):
             if loan.copy_id == copy_id and loan.returned_at is None:
@@ -491,6 +508,15 @@ class InMemoryLoanRepository(LoanRepository):
     def has_overdue(self, member_id: UUID, today: date) -> bool:
         return any(
             loan.member_id == member_id and loan.returned_at is None and loan.due_date < today
+            for loan in self._uow.find("loan")
+        )
+
+    def has_other_overdue(self, member_id: UUID, exclude_loan_id: UUID, today: date) -> bool:
+        return any(
+            loan.member_id == member_id
+            and loan.id != exclude_loan_id
+            and loan.returned_at is None
+            and loan.due_date < today
             for loan in self._uow.find("loan")
         )
 
@@ -524,6 +550,7 @@ class InMemoryReservationRepository(ReservationRepository):
         return self._uow.read("reservation", reservation_id)
 
     def get_for_update(self, reservation_id: UUID) -> Reservation:
+        self._uow.record_lock("reservation", reservation_id)
         res = self.get(reservation_id)
         self._uow.modify("reservation", res)
         return res
@@ -554,11 +581,14 @@ class InMemoryReservationRepository(ReservationRepository):
             for r in self._uow.find("reservation")
             if r.book_id == book_id and r.status is ReservationStatus.WAITING
         ]
-        if not waiting:
+        oldest = min(waiting, key=lambda r: r.reserved_at) if waiting else None
+        self._uow.record_lock("reservation", oldest.id if oldest is not None else None)
+        if oldest is None:
             return None
-        oldest = min(waiting, key=lambda r: r.reserved_at)
-        self._uow.modify("reservation", oldest)
-        return oldest
+        # stage a working copy so a rollback cannot leak the mutation
+        res = self.get(oldest.id)
+        self._uow.modify("reservation", res)
+        return res
 
     def has_waiting(self, book_id: UUID) -> bool:
         return any(
