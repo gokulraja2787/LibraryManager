@@ -395,6 +395,9 @@ class InMemoryCopyRepository(CopyRepository):
             raise Conflict("BARCODE_EXISTS", f"A copy with barcode {copy.barcode.value} exists.")
         self._uow.add("copy", copy)
 
+    def delete(self, copy: BookCopy) -> None:
+        self._uow.remove("copy", copy.id)
+
     def next_barcode(self) -> Barcode:
         self._uow.store.copy_barcode_counter += 1
         return Barcode(f"BC-{self._uow.store.copy_barcode_counter:06d}")
@@ -560,6 +563,13 @@ class InMemoryReservationRepository(ReservationRepository):
     def has_waiting(self, book_id: UUID) -> bool:
         return any(
             r.book_id == book_id and r.status is ReservationStatus.WAITING
+            for r in self._uow.find("reservation")
+        )
+
+    def has_open_for_book(self, book_id: UUID) -> bool:
+        return any(
+            r.book_id == book_id
+            and r.status in (ReservationStatus.WAITING, ReservationStatus.READY)
             for r in self._uow.find("reservation")
         )
 

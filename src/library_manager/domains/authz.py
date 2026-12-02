@@ -13,11 +13,16 @@ from library_manager.domains.common import Forbidden, NotFound, Role
 
 
 class ActorLike(Protocol):
-    """Structural view of the actor needed by authorisation rules."""
+    """Structural view of the actor needed by authorisation rules (read-only)."""
 
-    user_id: UUID
-    role: Role
-    member_id: UUID | None
+    @property
+    def user_id(self) -> UUID: ...
+
+    @property
+    def role(self) -> Role: ...
+
+    @property
+    def member_id(self) -> UUID | None: ...
 
 
 def require_librarian(actor: ActorLike) -> None:

@@ -7,6 +7,7 @@ section 5). All violations are ``RuleViolation``; the API maps them to HTTP by c
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import date
 from enum import StrEnum
 from uuid import UUID
 
@@ -42,6 +43,7 @@ class BookCopy:
     id: UUID
     book_id: UUID
     barcode: Barcode
+    acquired_on: date
     status: CopyStatus = CopyStatus.AVAILABLE
 
     def mark_on_loan(self) -> None:

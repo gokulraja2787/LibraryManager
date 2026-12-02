@@ -35,4 +35,6 @@ class CopyRepository(Protocol):
 
     def add(self, copy: BookCopy) -> None: ...
 
+    def delete(self, copy: BookCopy) -> None: ...  # hard delete with its book (R8)
+
     def next_barcode(self) -> Barcode: ...

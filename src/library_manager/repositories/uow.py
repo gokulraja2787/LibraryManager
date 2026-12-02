@@ -32,6 +32,7 @@ class UnitOfWork(Protocol):
 class InventoryUoW(UnitOfWork, Protocol):
     books: BookRepository
     copies: CopyRepository
+    reservations: ReservationRepository  # R8: remove_book checks for open reservations
 
 
 class MembersUoW(UnitOfWork, Protocol):

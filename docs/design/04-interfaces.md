@@ -175,6 +175,7 @@ Each service implementation depends on a **narrow UoW interface** listing only t
 class InventoryUoW(UnitOfWork, Protocol):
     books: BookRepository
     copies: CopyRepository
+    reservations: ReservationRepository   # R8: remove_book checks for open reservations
 
 class MembersUoW(UnitOfWork, Protocol):
     members: MemberRepository
@@ -227,6 +228,7 @@ class CopyRepository(Protocol):
     def list_for_book(self, book_id: UUID) -> Sequence[BookCopy]: ...
     def count_available(self, book_id: UUID) -> int: ...
     def add(self, copy: BookCopy) -> None: ...
+    def delete(self, copy: BookCopy) -> None: ...            # hard delete with its book (R8)
     def next_barcode(self) -> Barcode: ...
 
 class MemberRepository(Protocol):
@@ -272,6 +274,7 @@ class ReservationRepository(Protocol):
     def find_ready_for(self, member_id: UUID, copy_id: UUID) -> Reservation | None: ...
     def next_waiting_for_update(self, book_id: UUID) -> Reservation | None: ...   # oldest WAITING, SKIP LOCKED
     def has_waiting(self, book_id: UUID) -> bool: ...
+    def has_open_for_book(self, book_id: UUID) -> bool: ...  # WAITING or READY; R8
     def list_ready_expired(self, now: datetime) -> Sequence[Reservation]: ...
     def add(self, reservation: Reservation) -> None: ...
 
@@ -504,8 +507,8 @@ Implementations depend only on interfaces (`repositories/`, `service/`, `events/
 | Implementation | File | Implements | Constructor dependencies |
 |---|---|---|---|
 | `AuthServiceImpl` | `service/impl/auth.py` | `AuthService` | `Callable[[], AuthUoW]`, `PasswordHasher`, `TokenCodec`, `Clock`, `IdGenerator`, `session_minutes=30` |
-| `CatalogueServiceImpl` | `service/impl/inventory.py` | `CatalogueService` | `Callable[[], InventoryUoW]`, `Clock`, `IdGenerator` |
-| `CatalogueQueryServiceImpl` | `service/impl/inventory.py` | `CatalogueQueryService` | `CatalogueQueries` |
+| `CatalogueServiceImpl` | `service/impl/catalogue.py` | `CatalogueService` | `Callable[[], InventoryUoW]`, `Clock`, `IdGenerator` |
+| `CatalogueQueryServiceImpl` | `service/impl/catalogue.py` | `CatalogueQueryService` | `CatalogueQueries` |
 | `MemberServiceImpl` | `service/impl/member/members.py` | `MemberService` | `Callable[[], MembersUoW]`, `PasswordHasher`, `Clock`, `IdGenerator` |
 | `ContactChangeServiceImpl` | `service/impl/member/contact_changes.py` | `ContactChangeService` | `Callable[[], MembersUoW]`, `Clock`, `IdGenerator` |
 | `CirculationServiceImpl` | `service/impl/member/circulation.py` | `CirculationService` | `Callable[[], CirculationUoW]`, `LoanPolicy`, `Clock`, `IdGenerator` |

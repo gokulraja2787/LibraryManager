@@ -6,7 +6,7 @@ import pytest
 
 from library_manager.domains.common import Barcode, RuleViolation
 from library_manager.domains.inventory import BookCopy, CopyStatus
-from tests.builders import make_book_copy
+from tests.builders import TODAY, make_book_copy
 
 A, L, H, X, W = (
     CopyStatus.AVAILABLE,
@@ -120,5 +120,7 @@ def test_transition_matrix(current: CopyStatus, action: str) -> None:
 
 
 def test_new_copy_is_available_by_default() -> None:
-    copy = BookCopy(id=uuid4(), book_id=uuid4(), barcode=Barcode("BC-0002"))
+    copy = BookCopy(
+        id=uuid4(), book_id=uuid4(), barcode=Barcode("BC-0002"), acquired_on=TODAY
+    )
     assert copy.status is CopyStatus.AVAILABLE

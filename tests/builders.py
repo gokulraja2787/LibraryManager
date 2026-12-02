@@ -52,6 +52,7 @@ def make_book_copy(status: CopyStatus = CopyStatus.AVAILABLE, **overrides: Any) 
         "id": uuid4(),
         "book_id": uuid4(),
         "barcode": Barcode("BC-0001"),
+        "acquired_on": TODAY,
         "status": status,
     }
     return BookCopy(**{**fields, **overrides})
